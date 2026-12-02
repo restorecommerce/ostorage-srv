@@ -1,16 +1,22 @@
 import {
-  AuthZAction, PolicySetRQResponse, accessRequest,
-  DecisionResponse, Operation, ACSClientContext, Resource
+  AuthZAction,
+  PolicySetRQResponse,
+  accessRequest,
+  DecisionResponse,
+  Operation,
+  ACSClientContext,
+  ACSResource as Resource,
+  urns as acsUrns,
+  entities,
 } from '@restorecommerce/acs-client';
 import * as _ from 'lodash-es';
-import { createServiceConfig } from '@restorecommerce/service-config';
-import { createLogger } from '@restorecommerce/logger';
-import { Logger } from 'winston';
 import { createChannel, createClient } from '@restorecommerce/grpc-client';
 import { UserServiceDefinition, UserServiceClient } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/user.js';
 import { HeadObjectParams } from './interfaces.js';
 import { S3 } from 'aws-sdk';
 import { Response_Decision } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/access_control.js';
+import { createLogger, Logger } from '@restorecommerce/logger';
+import { createServiceConfig } from '@restorecommerce/service-config';
 
 export interface HierarchicalScope {
   id: string;
@@ -34,15 +40,21 @@ export interface FilterType {
   type?: 'string' | 'boolean' | 'number' | 'date' | 'array';
 }
 
+// cfg and logger
+export const cfg = createServiceConfig(process.cwd());
+const loggerCfg = cfg.get('logger');
+export const logger = createLogger(loggerCfg);
+export const urns = {
+  ...entities,
+  ...acsUrns,
+  roleScopingEntityURN: cfg?.get('authorization:urns:roleScopingEntityURN'),
+};
 // Create a ids client instance
 let idsClientInstance: UserServiceClient;
-const cfg = createServiceConfig(process.cwd());
 const getUserServiceClient = async () => {
   if (!idsClientInstance) {
     // identity-srv client to resolve subject ID by token
     const grpcIDSConfig = cfg.get('client:user');
-    const loggerCfg = cfg.get('logger');
-    const logger = createLogger(loggerCfg);
     if (grpcIDSConfig) {
       idsClientInstance = createClient({
         ...grpcIDSConfig,
@@ -81,14 +93,22 @@ export async function checkAccessRequest(ctx: ACSClientContext, resource: Resour
 
   let result: DecisionResponse | PolicySetRQResponse;
   try {
-    result = await accessRequest(subject, resource, action, ctx, { operation, roleScopingEntityURN: cfg?.get('authorization:urns:roleScopingEntityURN') });
-  } catch (err) {
+    result = await accessRequest(
+      subject,
+      resource,
+      action,
+      ctx,
+      {
+        operation,
+        roleScopingEntityURN: urns.roleScopingEntityURN
+      });
+  } catch ({code, details, message}: any) {
     return {
       decision: Response_Decision.DENY,
       obligations: [],
       operation_status: {
-        code: err.code || 500,
-        message: err.details || err.message,
+        code: Number.isInteger(code) ? code : 500,
+        message: details ?? message ?? 'Unknown Error!',
       }
     };
   }
@@ -102,23 +122,23 @@ export const marshallProtobufAny = (msg: any): any => {
   };
 };
 
-export const unmarshallProtobufAny = (msg: any, logger: Logger): any => {
+export const unmarshallProtobufAny = (msg: any, logger?: Logger): any => {
   try {
     return JSON.parse(msg.value.toString());
   } catch (error) {
-    logger.error('Error unmarshalling data', { code: error.code, message: error.message, stack: error.stack });
+    logger?.error('Error unmarshalling data', error);
   }
 };
 
 export const getHeadObject = async (headObjectParams: HeadObjectParams,
-  ossClient: S3, logger: Logger): Promise<any> => {
+  ossClient: S3, logger?: Logger): Promise<any> => {
   try {
     return new Promise((resolve, reject) => {
       ossClient.headObject(headObjectParams, (err: any, data) => {
         if (err) {
           // map the s3 error codes to standard chassis-srv errors
           if (err.code === 'NotFound') {
-            logger.info(`Object metadata for Key ${headObjectParams.Key} not found`);
+            logger?.info(`Object metadata for Key ${headObjectParams.Key} not found`);
             resolve({
               status: {
                 id: headObjectParams.Key,
@@ -127,7 +147,7 @@ export const getHeadObject = async (headObjectParams: HeadObjectParams,
               }
             });
           }
-          logger.error('Error occurred while retrieving metadata for object',
+          logger?.error('Error occurred while retrieving metadata for object',
             {
               Bucket: headObjectParams.Bucket, Key: headObjectParams.Key, error: err, errorStack: err.stack
             });
@@ -136,19 +156,19 @@ export const getHeadObject = async (headObjectParams: HeadObjectParams,
           }
           reject(err);
         } else {
-          logger.debug(`Object metadata for Key ${headObjectParams.Key}`, data);
+          logger?.debug(`Object metadata for Key ${headObjectParams.Key}`, data);
           resolve(data);
         }
       });
     });
-  } catch (error) {
-    logger.error('Error occurred while retrieving metadata for object', { code: error.code, message: error.message, stack: error.stack });
-    const code = Number.isNaN(error.code) ? 500 : error.code;
+  } catch (error: any) {
+    logger?.error('Error occurred while retrieving metadata for object', error);
+    const code = Number.isInteger(error.code) ? error.code : 500;
     return {
       status: {
         id: headObjectParams.Key,
         code,
-        message: error.message
+        message: error.message ?? 'Unknown Error!'
       }
     };
   }

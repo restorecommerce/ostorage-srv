@@ -1,20 +1,14 @@
 import { Worker } from './worker.js';
-import { createServiceConfig } from '@restorecommerce/service-config';
-import { createLogger } from '@restorecommerce/logger';
+import { cfg, logger } from './utils.js';
 
-// cfg and logger
-const cfg = createServiceConfig(process.cwd());
-const loggerCfg = cfg.get('logger');
-const logger = createLogger(loggerCfg);
-
-const worker = new Worker();
-worker.start().then().catch((err) => {
+const worker = new Worker(cfg, logger);
+worker.start().catch((err) => {
   logger.error('startup error', err);
   process.exit(1);
 });
 
 process.on('SIGINT', () => {
-  worker.stop().then().catch((err) => {
+  worker.stop().catch((err) => {
     logger.error('shutdown error', err);
     process.exit(1);
   });
