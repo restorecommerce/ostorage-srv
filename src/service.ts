@@ -1,14 +1,12 @@
 import * as _ from 'lodash-es';
-import pkg from 'aws-sdk';
+import { S3 } from 'aws-sdk';
 import { Readable } from 'node:stream';
 import { errors } from '@restorecommerce/chassis-srv';
 import {
-  checkAccessRequest, unmarshallProtobufAny,
-  marshallProtobufAny, getHeadObject
-} from './utils.js';
-import {
-  AuthZAction, ACSAuthZ, PolicySetRQResponse,
-  updateConfig, DecisionResponse, Operation
+  AuthZAction,
+  PolicySetRQResponse,
+  DecisionResponse,
+  Operation,
 } from '@restorecommerce/acs-client';
 import { CopyObjectParams } from './interfaces.js';
 import { RedisClientType } from 'redis';
@@ -24,10 +22,19 @@ import { Response_Decision } from '@restorecommerce/rc-grpc-clients/dist/generat
 import { Attribute } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/attribute.js';
 import { Subject } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/auth.js';
 import { Meta } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/meta.js';
-import { DeleteResponse } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/resource_base.js';
+import { DeleteResponse, FilterOp } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/resource_base.js';
 import { OperationStatus, Status } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/status.js';
+import { ServiceConfig } from '@restorecommerce/service-config';
+import { Logger } from '@restorecommerce/logger';
+import { Topic } from '@restorecommerce/kafka-client';
+import {
+  checkAccessRequest,
+  unmarshallProtobufAny,
+  marshallProtobufAny,
+  getHeadObject,
+  urns,
+} from './utils.js';
 
-const { S3 } = pkg;
 const META_OWNER = 'meta.owners';
 const EQ = 'eq';
 
@@ -36,23 +43,22 @@ const OPERATION_STATUS_SUCCESS = {
   message: 'success'
 };
 
-export class Service implements ObjectServiceImplementation {
-  ossClient: S3; // object storage frameworks are S3-compatible
-  buckets: string[];
-  bucketsLifecycleConfigs?: any;
-  authZ: ACSAuthZ;
-  cfg: any;
+export class ObjectService implements ObjectServiceImplementation {
+  readonly ossClient: S3; // object storage frameworks are S3-compatible
+  readonly buckets: string[];
+  readonly bucketsLifecycleConfigs?: any;
   authZCheck: boolean;
-  idsService: any;
-  aclRedisClient: RedisClientType<any, any>;
 
-  constructor(cfg: any, private logger: any, private topics: any, authZ: ACSAuthZ,
-    idsService: any, aclRedisClient: RedisClientType<any, any>) {
+  constructor(
+    private readonly cfg: ServiceConfig,
+    private readonly logger: Logger,
+    private readonly topics: Record<string, Topic>,
+    private readonly idsService: any,
+    private readonly aclRedisClient: RedisClientType<any, any>
+  ) {
     this.ossClient = new S3(cfg.get('s3:client'));
-    this.buckets = cfg.get('s3:buckets') || [];
+    this.buckets = cfg.get('s3:buckets') ?? [];
     this.bucketsLifecycleConfigs = cfg.get('s3.bucketsLifecycleConfigs');
-    this.authZ = authZ;
-    this.cfg = cfg;
     this.authZCheck = cfg.get('authorization:enabled');
     this.idsService = idsService;
     this.aclRedisClient = aclRedisClient;
@@ -67,7 +73,7 @@ export class Service implements ObjectServiceImplementation {
         }, (err, data) => {
           if (err) {
             if (err.statusCode != 409) { // bucket already owned by you
-              this.logger.error(`Error creating bucket ${bucket}`);
+              this.logger?.error(`Error creating bucket ${bucket}`);
             }
           }
           resolve(data);
@@ -77,21 +83,21 @@ export class Service implements ObjectServiceImplementation {
 
     // Bucket lifecycle configuration
     // get a list of all the bucket names for which rules exist
-    const existingBucketRules = [];
+    const existingBucketRules = new Array<string>();
     // bucket names for which the existing rules should be deleted
-    const deleteBucketRules = [];
+    const deleteBucketRules = new Array<string>();
     // bucket names for the rules in configuration
-    const updateBucketRules = [];
+    const updateBucketRules = new Array<string>();
 
     for (const bucket of this.buckets) {
       await new Promise((resolve, reject) => {
         this.ossClient.getBucketLifecycleConfiguration({ Bucket: bucket }, (err, data) => {
           if (err) {
             if (err.code == 'NoSuchLifecycleConfiguration') {
-              this.logger.info(`No rules are preconfigured for bucket: ${bucket}`);
+              this.logger?.info(`No rules are preconfigured for bucket: ${bucket}`);
               resolve(err);
             } else {
-              this.logger.error('Error occurred while retrieving BucketLifecycleConfiguration for bucket:',
+              this.logger?.error('Error occurred while retrieving BucketLifecycleConfiguration for bucket:',
                 {
                   Bucket: bucket, error: err, errorStack: err.stack
                 });
@@ -104,7 +110,7 @@ export class Service implements ObjectServiceImplementation {
               resolve(data);
             } else {
               // no data found
-              this.logger.error(`No data found! Error occurred while retrieving BucketLifecycleConfiguration for bucket: ${bucket}`);
+              this.logger?.error(`No data found! Error occurred while retrieving BucketLifecycleConfiguration for bucket: ${bucket}`);
               reject(data);
             }
           }
@@ -130,13 +136,13 @@ export class Service implements ObjectServiceImplementation {
         await new Promise((resolve, reject) => {
           this.ossClient.deleteBucketLifecycle({ Bucket: bucket }, (err, data) => {
             if (err) { // an error occurred
-              this.logger.error('Error occurred while removing BucketLifecycleConfiguration for bucket:',
+              this.logger?.error('Error occurred while removing BucketLifecycleConfiguration for bucket:',
                 {
                   Bucket: bucket, error: err, errorStack: err.stack
                 });
               reject(err);
             } else { // successful response
-              this.logger.info(`Successfully removed BucketLifecycleConfiguration for bucket: ${bucket}`);
+              this.logger?.info(`Successfully removed BucketLifecycleConfiguration for bucket: ${bucket}`);
               resolve(data);
             }
           });
@@ -149,13 +155,13 @@ export class Service implements ObjectServiceImplementation {
         await new Promise((resolve, reject) => {
           this.ossClient.putBucketLifecycleConfiguration(bucketLifecycleParams, (err, data) => {
             if (err) { // an error occurred
-              this.logger.error('Error occurred while adding BucketLifecycleConfiguration for:',
+              this.logger?.error('Error occurred while adding BucketLifecycleConfiguration for:',
                 {
                   bucket: bucketName, error: err, errorStack: err.stack
                 });
               reject(err);
             } else { // successful response
-              this.logger.info(`Successfully added BucketLifecycleConfiguration for bucket: ${bucketName}`);
+              this.logger?.info(`Successfully added BucketLifecycleConfiguration for bucket: ${bucketName}`);
               resolve(data);
             }
           });
@@ -168,13 +174,13 @@ export class Service implements ObjectServiceImplementation {
         await new Promise((resolve, reject) => {
           this.ossClient.deleteBucketLifecycle({ Bucket: existingBucketRule }, (err, data) => {
             if (err) { // an error occurred
-              this.logger.error('Error occurred while removing BucketLifecycleConfiguration for bucket:',
+              this.logger?.error('Error occurred while removing BucketLifecycleConfiguration for bucket:',
                 {
                   bucket: existingBucketRule, error: err, errorStack: err.stack
                 });
               reject(err);
             } else { // successful response
-              this.logger.info(`Successfully removed BucketLifecycleConfiguration for bucket: ${existingBucketRule}`);
+              this.logger?.info(`Successfully removed BucketLifecycleConfiguration for bucket: ${existingBucketRule}`);
               resolve(data);
             }
           });
@@ -183,18 +189,17 @@ export class Service implements ObjectServiceImplementation {
     }
   }
 
-  private filterObjects(requestFilter, object, listResponse) {
+  private filterObjects(requestFilter: FilterOp, object: any, listResponse: ListResponse) {
     // if filter is provided return data based on filter
     if (!_.isEmpty(requestFilter?.filters)) {
       const filters = requestFilter.filters[0];
       if (filters && filters?.field == META_OWNER && filters?.operation == EQ && filters?.value) {
         let metaOwnerVal;
-        const ownerInstanceURN = this.cfg.get('authorization:urns:ownerInstance');
-        if (object?.meta?.owners && _.isArray(object.meta.owners)) {
+        if (object?.meta?.owners && Array.isArray(object.meta.owners)) {
           for (const owner of object.meta.owners) {
             if (owner?.attributes?.length > 0) {
               for (const ownerInstObj of owner.attributes) {
-                if (ownerInstObj?.id === ownerInstanceURN) {
+                if (ownerInstObj?.id === urns.ownerInstance) {
                   metaOwnerVal = ownerInstObj?.value;
                 }
               }
@@ -219,7 +224,7 @@ export class Service implements ObjectServiceImplementation {
 
   async list(request: ListRequest, ctx: any): Promise<DeepPartial<ListResponse>> {
     const { bucket, filters, max_keys, prefix } = request;
-    this.logger.info(`Received a request to list objects on bucket ${bucket}`);
+    this.logger?.info(`Received a request to list objects on bucket ${bucket}`);
     const subject = request.subject;
     let acsResponse: PolicySetRQResponse; // WhatisAllowed check for Read operation
     try {
@@ -230,7 +235,7 @@ export class Service implements ObjectServiceImplementation {
       acsResponse = await checkAccessRequest(ctx, [{ resource: bucket }], AuthZAction.READ,
         Operation.whatIsAllowed) as PolicySetRQResponse;
     } catch (err: any) {
-      this.logger.error('Error occurred requesting access-control-srv for list operation', err);
+      this.logger?.error('Error occurred requesting access-control-srv for list operation', err);
       return {
         operation_status: {
           code: Number.isInteger(err?.code) ? err.code : 500,
@@ -245,8 +250,6 @@ export class Service implements ObjectServiceImplementation {
     if (acsResponse?.custom_query_args?.length > 0) {
       customArgs = acsResponse.custom_query_args[0].custom_arguments;
     }
-    const ownerIndictaorEntURN = this.cfg.get('authorization:urns:ownerIndicatoryEntity');
-    const ownerInstanceURN = this.cfg.get('authorization:urns:ownerInstance');
     let customArgsFilter, ownerValues, ownerIndicatorEntity;
     if (customArgs?.value) {
       try {
@@ -256,7 +259,7 @@ export class Service implements ObjectServiceImplementation {
           code: Number.isInteger(err?.code) ? err.code : 500,
           message: err?.message,
         }
-        this.logger.error('Error parsing ACS response in list endpoint', {
+        this.logger?.error('Error parsing ACS response in list endpoint', {
           operation_status,
           stack: err?.stack
         });
@@ -294,7 +297,7 @@ export class Service implements ObjectServiceImplementation {
           objList = await new Promise((resolve, reject) => {
             this.ossClient.listObjectsV2(request, (err: any, data: any) => {
               if (err) {
-                this.logger.error('Error occurred while listing objects',
+                this.logger?.error('Error occurred while listing objects',
                   {
                     bucket: request.Bucket, error: err, errorStack: err.stack
                   });
@@ -329,16 +332,16 @@ export class Service implements ObjectServiceImplementation {
               try {
                 objectMeta = JSON.parse(meta.Metadata.meta);
               } catch (error) {
-                this.logger.error('Error parsing object meta data in list endpoint', { code: error.code, message: error.message, stack: error.stack });
+                this.logger?.error('Error parsing object meta data in list endpoint', error);
               }
               if (meta?.LastModified && objectMeta) {
-                this.logger.debug('List api LastModified', { lastModified: meta?.LastModified });
+                this.logger?.debug('List api LastModified', { lastModified: meta?.LastModified });
                 objectMeta.modified = new Date(meta.LastModified);
               }
             }
             const object = { object_name: objectName, url, meta: objectMeta };
             // authorization filter check
-            if (this.cfg.get('authorization:enabled')) {
+            if (this.authZCheck) {
               // if target objects owners instance `ownerInst` is contained in the
               // list of applicable `ownerValues` returned from ACS ie. ownerValues.includes(ownerInst)
               // then its considred a match for further filtering based on filter field if it exists
@@ -348,9 +351,9 @@ export class Service implements ObjectServiceImplementation {
               else if (objectMeta?.owners?.length > 0) {
                 // no scoping defined in the Rule
                 for (const idVal of objectMeta.owners) {
-                  if (idVal && idVal.id === ownerIndictaorEntURN && idVal.value === ownerIndicatorEntity && idVal.attributes?.length > 0) {
+                  if (idVal && idVal.id === urns.ownerIndicatoryEntity && idVal.value === ownerIndicatorEntity && idVal.attributes?.length > 0) {
                     for (const ownInstObj of idVal.attributes) {
-                      if (ownInstObj?.id === ownerInstanceURN && ownInstObj?.value && ownerValues.includes(ownInstObj.value)) {
+                      if (ownInstObj?.id === urns.ownerInstance && ownInstObj?.value && ownerValues.includes(ownInstObj.value)) {
                         this.filterObjects(filters, object, listResponse);
                       }
                     }
@@ -375,8 +378,8 @@ export class Service implements ObjectServiceImplementation {
     if (!subject) {
       subject = { id: '', scope: '', token: '', unauthenticated: undefined };
     }
-    this.logger.info(`Received a request to get object ${key} on bucket ${bucket}`);
-    if (!_.includes(this.buckets, bucket)) {
+    this.logger?.info(`Received a request to get object ${key} on bucket ${bucket}`);
+    if (!this.buckets?.includes(bucket)) {
       yield {
         response: {
           payload: null,
@@ -434,7 +437,7 @@ export class Service implements ObjectServiceImplementation {
               err = new errors.NotFound('Specified key does not exist');
               err.code = 404;
             }
-            this.logger.error('Error occurred while retrieving object tag',
+            this.logger?.error('Error occurred while retrieving object tag',
               {
                 Key: key, error: err, errorStack: err.stack
               });
@@ -445,7 +448,7 @@ export class Service implements ObjectServiceImplementation {
         });
       });
     } catch (err: any) {
-      this.logger.info('No object tagging found for key:', { Key: key });
+      this.logger?.info('No object tagging found for key:', { Key: key });
       yield {
         response: {
           payload: null,
@@ -471,7 +474,7 @@ export class Service implements ObjectServiceImplementation {
           // restore ACL from redis into metaObj
           const acl = await this.aclRedisClient.get(`${bucket}:${key}`);
           if (acl) {
-            metaObj.acls = JSON.parse(acl);
+            metaObj.acls = typeof acl === 'string' ? JSON.parse(acl) : acl;
           }
         }
         if (headObject?.Metadata?.data) {
@@ -482,7 +485,7 @@ export class Service implements ObjectServiceImplementation {
         }
       }
     } catch (error) {
-      this.logger.error('Error parsing Object meta data in get endpoint', { code: error.code, message: error.message, stack: error.stack });
+      this.logger?.error('Error parsing Object meta data in get endpoint', error);
     }
 
     // capture options from response headers
@@ -535,11 +538,10 @@ export class Service implements ObjectServiceImplementation {
 
       if (metaObj?.owners?.length > 0) {
         let metaOwnerVal;
-        const ownerInstanceURN = this.cfg.get('authorization:urns:ownerInstance');
         for (const owner of metaObj.owners) {
           if (owner?.attributes?.length > 0) {
             for (const ownerInstObj of owner.attributes) {
-              if (ownerInstObj.id === ownerInstanceURN) {
+              if (ownerInstObj.id === urns.ownerInstance) {
                 metaOwnerVal = ownerInstObj.value;
               }
             }
@@ -548,7 +550,7 @@ export class Service implements ObjectServiceImplementation {
         // restore scope for acs check from metaObj owners
         subject.scope = metaOwnerVal;
       } else {
-        this.logger.debug('Object does not contain owners information');
+        this.logger?.debug('Object does not contain owners information');
       }
       // resource identifier is key here
       const resource = { id: key, bucket, meta: metaObj, data, subject: { id: meta_subject.id } };
@@ -562,7 +564,7 @@ export class Service implements ObjectServiceImplementation {
         acsResponse = await checkAccessRequest(ctx, [{ resource: bucket, id: key }], AuthZAction.READ,
           Operation.isAllowed);
       } catch (err: any) {
-        this.logger.error('Error occurred requesting access-control-srv for get operation', err);
+        this.logger?.error('Error occurred requesting access-control-srv for get operation', err);
         yield {
           response: {
             payload: null,
@@ -595,7 +597,7 @@ export class Service implements ObjectServiceImplementation {
       // and create stream from it
       const downloadable = this.ossClient.getObject({ Bucket: bucket, Key: key }).createReadStream();
       if (headObject?.LastModified && metaObj) {
-        this.logger.debug('GET api LastModified', { lastModified: headObject?.LastModified });
+        this.logger?.debug('GET api LastModified', { lastModified: headObject?.LastModified });
         metaObj.modified = new Date(headObject.LastModified);
       }
 
@@ -617,7 +619,7 @@ export class Service implements ObjectServiceImplementation {
           };
         }
       } catch (err: any) {
-        this.logger.error('Error piping streamable response', { err: err.messsage });
+        this.logger?.error('Error piping streamable response', { err: err.messsage });
         const code = (err as any).code || 500;
         yield {
           response: {
@@ -631,7 +633,7 @@ export class Service implements ObjectServiceImplementation {
           operation_status: OPERATION_STATUS_SUCCESS
         };
       }
-      this.logger.info(`S3 read stream ended and Object ${key} download from ${bucket} bucket successful`);
+      this.logger?.info(`S3 read stream ended and Object ${key} download from ${bucket} bucket successful`);
       // emit objectDownloadRequested event
       // collect all metadata
       const allMetadata = {
@@ -654,7 +656,7 @@ export class Service implements ObjectServiceImplementation {
           subject
         };
         this.topics['ostorage'].emit('objectDownloadRequested', objectDownloadRequestPayload);
-        this.logger.info('Emitted Event objectDownloadRequested successfully', objectDownloadRequestPayload);
+        this.logger?.info('Emitted Event objectDownloadRequested successfully', objectDownloadRequestPayload);
       }
       return;
     }
@@ -671,7 +673,6 @@ export class Service implements ObjectServiceImplementation {
       targetScope = subject.scope;
     }
     const ownerAttributes: Attribute[] = [];
-    const urns = this.cfg.get('authorization:urns');
     if (targetScope) {
       ownerAttributes.push(
         {
@@ -706,12 +707,12 @@ export class Service implements ObjectServiceImplementation {
         options = item.options;
         subject = item.subject;
         meta = item.meta;
-        this.logger.info(`Received a request to put object ${key} on bucket ${bucket}`);
+        this.logger?.info(`Received a request to put object ${key} on bucket ${bucket}`);
       }
     }
     readable.push(null);
     try {
-      if (!_.includes(this.buckets, bucket)) {
+      if (!this.buckets?.includes(bucket)) {
         return {
           response: {
             payload: null,
@@ -742,7 +743,7 @@ export class Service implements ObjectServiceImplementation {
         acsResponse = await checkAccessRequest(ctx, [{ resource: bucket, id: key }], AuthZAction.CREATE,
           Operation.isAllowed) as DecisionResponse;
       } catch (err: any) {
-        this.logger.error('Error occurred requesting access-control-srv for put operation', err);
+        this.logger?.error('Error occurred requesting access-control-srv for put operation', err);
         return {
           response: {
             payload: null,
@@ -785,7 +786,7 @@ export class Service implements ObjectServiceImplementation {
       );
       return response;
     } catch (e: any) {
-      this.logger.error('Error occurred while storing object.', e);
+      this.logger?.error('Error occurred while storing object.', e);
       return {
         response: {
           payload: null,
@@ -802,7 +803,7 @@ export class Service implements ObjectServiceImplementation {
 
   private async storeObject(key: string, bucket: string, readable: Readable, meta: Meta,
     options: Options, subjectID: string): Promise<PutResponse> {
-    this.logger.info('Received a request to store Object:', { Key: key, Bucket: bucket });
+    this.logger?.info('Received a request to store Object:', { Key: key, Bucket: bucket });
     try {
       let data = {};
       if (options?.data) {
@@ -871,7 +872,7 @@ export class Service implements ObjectServiceImplementation {
           Tagging: TaggingQueryParams // this param looks like 'key1=val1&key2=val2'
         }, (err: any, data: any) => {
           if (err) {
-            this.logger.error('Error occurred while storing object',
+            this.logger?.error('Error occurred while storing object',
               {
                 Key: key, Bucket: bucket, error: err, errStack: err.stack
               });
@@ -912,7 +913,7 @@ export class Service implements ObjectServiceImplementation {
         }
         const url = bucketWithKey ? `//${bucketWithKey}` : `//${bucket}/${key}`;
         const tags = options && options.tags;
-        this.logger.info(`Object ${key} uploaded successfully to bucket ${bucket}`, { url });
+        this.logger?.info(`Object ${key} uploaded successfully to bucket ${bucket}`, { url });
         return {
           response: {
             payload: { key, bucket, url, meta, tags, length },
@@ -921,13 +922,13 @@ export class Service implements ObjectServiceImplementation {
           operation_status: OPERATION_STATUS_SUCCESS
         };
       } else {
-        this.logger.error('No output returned when trying to store object',
+        this.logger?.error('No output returned when trying to store object',
           {
             Key: key, Bucket: bucket
           });
       }
     } catch (err: any) {
-      this.logger.error('Error storing object', err);
+      this.logger?.error('Error storing object', err);
       return {
         response: {
           payload: null,
@@ -940,7 +941,7 @@ export class Service implements ObjectServiceImplementation {
 
   async move(request: MoveRequestList, context?: any): Promise<DeepPartial<MoveResponseList>> {
     const { items, subject } = request;
-    this.logger.info('Received a request to Move Object', { items: request.items });
+    this.logger?.info('Received a request to Move Object', { items: request.items });
     const moveResponse: MoveResponseList = {
       responses: [],
       operation_status: { code: 0, message: '' }
@@ -1018,14 +1019,14 @@ export class Service implements ObjectServiceImplementation {
       }
     }
     moveResponse.operation_status = { code: 200, message: 'success' };
-    this.logger.info('Move Object response', moveResponse);
+    this.logger?.info('Move Object response', moveResponse);
     return moveResponse;
   }
 
   async updateACL(request: UpdateACLRequestList, ctx: any): Promise<DeepPartial<UpdateACLResponseList>> {
     const updateACLResponse: UpdateACLResponseList = { responses: [], operation_status: { code: 0, message: '' } };
     let subject = request.subject;
-    this.logger.info('Update ACL request', { items: request.items });
+    this.logger?.info('Update ACL request', { items: request.items });
     for (const item of request.items || []) {
       if (!item?.bucket || !item?.key) {
         updateACLResponse.responses.push({
@@ -1064,7 +1065,7 @@ export class Service implements ObjectServiceImplementation {
           }
           const acl = await this.aclRedisClient.get(`${item.bucket}:${redisKey}`);
           if (acl) {
-            metaObj.acls = JSON.parse(acl);
+            metaObj.acls = typeof acl === 'string' ? JSON.parse(acl) : acl;
           }
         }
         if (headObject.Metadata.data) {
@@ -1078,7 +1079,7 @@ export class Service implements ObjectServiceImplementation {
           code: Number.isInteger(err?.code) ? err.code : 500,
           message: err.message,
         };
-        this.logger.error('Error parsing object meta data in copy endpoint', {
+        this.logger?.error('Error parsing object meta data in copy endpoint', {
           status,
           stack: err.stack
         });
@@ -1116,7 +1117,7 @@ export class Service implements ObjectServiceImplementation {
         acsResponse = await checkAccessRequest(ctx, [{ resource: item.bucket, id: item.key }], AuthZAction.MODIFY,
           Operation.isAllowed);
       } catch (err: any) {
-        this.logger.error('Error occurred requesting access-control-srv for modifying ACL', err);
+        this.logger?.error('Error occurred requesting access-control-srv for modifying ACL', err);
         updateACLResponse.responses.push({
           status: {
             id: item.key,
@@ -1154,7 +1155,7 @@ export class Service implements ObjectServiceImplementation {
       });
     }
     updateACLResponse.operation_status = { code: 200, message: 'success' };
-    this.logger.info('Update ACL response', updateACLResponse);
+    this.logger?.info('Update ACL response', updateACLResponse);
     return updateACLResponse;
   }
 
@@ -1171,7 +1172,7 @@ export class Service implements ObjectServiceImplementation {
     if (subject?.scope) {
       destinationSubjectScope = subject.scope;
     }
-    this.logger.info('Received a request to Copy Object', { items: request.items });
+    this.logger?.info('Received a request to Copy Object', { items: request.items });
     if (request?.items?.length > 0) {
       for (const item of request.items) {
         bucket = item?.bucket;
@@ -1211,7 +1212,7 @@ export class Service implements ObjectServiceImplementation {
         const headObjectParams = { Bucket: sourceBucketName, Key: sourceKeyName };
         const headObject: any = await getHeadObject(headObjectParams, this.ossClient, this.logger);
         if (headObject?.LastModified) {
-          this.logger.debug('Copy api last modified', { lastModified: headObject?.LastModified });
+          this.logger?.debug('Copy api last modified', { lastModified: headObject?.LastModified });
           meta.modified = new Date(headObject?.LastModified);
         }
         if (headObject?.status) {
@@ -1240,7 +1241,7 @@ export class Service implements ObjectServiceImplementation {
               }
               const acl = await this.aclRedisClient.get(`${sourceBucketName}:${redisKey}`);
               if (acl) {
-                metaObj.acls = JSON.parse(acl);
+                metaObj.acls = typeof acl === 'string' ? JSON.parse(acl) : acl;
               }
             }
             if (headObject.Metadata.data) {
@@ -1255,7 +1256,7 @@ export class Service implements ObjectServiceImplementation {
             code: Number.isInteger(err?.code) ? err.code : 500,
             message: err.message,
           };
-          this.logger.error('Error parsing object meta data in copy endpoint', {
+          this.logger?.error('Error parsing object meta data in copy endpoint', {
             status,
             stack: err.stack
           });
@@ -1293,7 +1294,7 @@ export class Service implements ObjectServiceImplementation {
           acsResponse = await checkAccessRequest(ctx, [{ resource: sourceBucketName, id: key }], AuthZAction.READ,
             Operation.isAllowed);
         } catch (err: any) {
-          this.logger.error('Error occurred requesting access-control-srv for copy read', err);
+          this.logger?.error('Error occurred requesting access-control-srv for copy read', err);
           grpcResponse.responses.push({
             status: {
               id: sourceKeyName,
@@ -1432,7 +1433,7 @@ export class Service implements ObjectServiceImplementation {
               }
               this.ossClient.copyObject(params, async (err: any, data) => {
                 if (err) {
-                  this.logger.error('Error occurred while copying object:',
+                  this.logger?.error('Error occurred while copying object:',
                     {
                       Bucket: bucket, Key: key, error: err, errorStack: err.stack
                     });
@@ -1440,7 +1441,7 @@ export class Service implements ObjectServiceImplementation {
                 } else {
                   const eTag = data.CopyObjectResult.ETag;
                   const lastModified = data.CopyObjectResult.LastModified;
-                  this.logger.info('Copy object successful!', {
+                  this.logger?.info('Copy object successful!', {
                     Bucket: bucket, Key: key, ETag: eTag, LastModified: lastModified
                   });
                   resolve(data);
@@ -1515,7 +1516,7 @@ export class Service implements ObjectServiceImplementation {
           const objectTagging: any = await new Promise((resolve, reject) => {
             this.ossClient.getObjectTagging(headObjectParams, async (err: any, data) => {
               if (err) {
-                this.logger.error('Error occurred while retrieving tagging for object:',
+                this.logger?.error('Error occurred while retrieving tagging for object:',
                   {
                     Bucket: sourceBucketName, Key: sourceKeyName, error: err, errorStack: err.stack
                   });
@@ -1555,7 +1556,7 @@ export class Service implements ObjectServiceImplementation {
               }
               this.ossClient.copyObject(params, async (err: any, data) => {
                 if (err) {
-                  this.logger.error('Error occurred while copying object:',
+                  this.logger?.error('Error occurred while copying object:',
                     {
                       Bucket: bucket, Key: key, error: err, errorStack: err.stack
                     });
@@ -1563,7 +1564,7 @@ export class Service implements ObjectServiceImplementation {
                 } else {
                   const eTag = data.CopyObjectResult.ETag;
                   const lastModified = data.CopyObjectResult.LastModified;
-                  this.logger.info('Copy object successful', {
+                  this.logger?.info('Copy object successful', {
                     Bucket: bucket, Key: key, ETag: eTag, LastModified: lastModified
                   });
                   resolve(data);
@@ -1575,7 +1576,7 @@ export class Service implements ObjectServiceImplementation {
               code: Number.isInteger(err?.code) ? err.code : 500,
               message: err?.message
             };
-            this.logger.error('Error copying object', status, err.stack);
+            this.logger?.error('Error copying object', status, err.stack);
             grpcResponse.responses.push({
               status
             });
@@ -1592,12 +1593,12 @@ export class Service implements ObjectServiceImplementation {
           };
           grpcResponse.responses.push({ payload: copiedObject, status: { id: key, code: 200, message: 'success' } });
         } else {
-          this.logger.error('Copy object failed for:', { DestinationBucket: bucket, CopySource: copySource, Key: key, Meta: meta, Options: options });
+          this.logger?.error('Copy object failed for:', { DestinationBucket: bucket, CopySource: copySource, Key: key, Meta: meta, Options: options });
         }
       }
     }
     grpcResponse.operation_status = { code: 200, message: 'success' };
-    this.logger.info('Copy Object response', grpcResponse);
+    this.logger?.info('Copy Object response', grpcResponse);
     return grpcResponse;
   }
 
@@ -1616,14 +1617,14 @@ export class Service implements ObjectServiceImplementation {
   async delete(request: DeleteRequest, ctx: any): Promise<DeepPartial<DeleteResponse>> {
     const { bucket, key } = request;
     const subject = request.subject;
-    if (!_.includes(this.buckets, bucket)) {
+    if (!this.buckets?.includes(bucket)) {
       return {
         status: [{ id: key, code: 400, message: `Invalid bucket name ${bucket}` }],
         operation_status: OPERATION_STATUS_SUCCESS
       };
     }
 
-    this.logger.info(`Received a request to delete object ${key} on bucket ${bucket}`);
+    this.logger?.info(`Received a request to delete object ${key} on bucket ${bucket}`);
     const resources = { Bucket: bucket, Key: key };
     const headObject: any = await getHeadObject(resources, this.ossClient, this.logger);
     if (headObject?.status) {
@@ -1643,7 +1644,7 @@ export class Service implements ObjectServiceImplementation {
           // restore ACL from redis into metaObj
           const acl = await this.aclRedisClient.get(`${bucket}:${key}`);
           if (acl) {
-            metaObj.acls = JSON.parse(acl);
+            metaObj.acls = typeof acl === 'string' ? JSON.parse(acl) : acl;
           }
         }
         if (headObject.Metadata.data) {
@@ -1654,7 +1655,7 @@ export class Service implements ObjectServiceImplementation {
         }
       }
     } catch (error) {
-      this.logger.error('Error parsing object meta data in delete endpoint', { code: error.code, message: error.message, stack: error.stack });
+      this.logger?.error('Error parsing object meta data in delete endpoint', error);
     }
     Object.assign(resources, { meta: metaObj, data, subject: { id: meta_subject.id } });
     let acsResponse: DecisionResponse;
@@ -1668,7 +1669,7 @@ export class Service implements ObjectServiceImplementation {
       acsResponse = await checkAccessRequest(ctx, [{ resource: bucket, id: key }], AuthZAction.DELETE,
         Operation.isAllowed);
     } catch (err: any) {
-      this.logger.error('Error occurred requesting access-control-srv for delete operation:', err);
+      this.logger?.error('Error occurred requesting access-control-srv for delete operation:', err);
       return {
         status: [{
           id: key,
@@ -1691,7 +1692,7 @@ export class Service implements ObjectServiceImplementation {
     }).promise();
 
     if (result.$response.error) {
-      this.logger.error(`Error while deleting object ${key} from bucket ${bucket}`, {
+      this.logger?.error(`Error while deleting object ${key} from bucket ${bucket}`, {
         error: result.$response.error
       });
       return {
@@ -1699,55 +1700,16 @@ export class Service implements ObjectServiceImplementation {
         operation_status: OPERATION_STATUS_SUCCESS
       };
     }
-    this.logger.info(`Successfully deleted object ${key} from bucket ${bucket}`);
+    this.logger?.info(`Successfully deleted object ${key} from bucket ${bucket}`);
     // delete ACL key from redis if it exists
     const acl = await this.aclRedisClient.get(`${bucket}:${key}`);
     if (acl) {
       await this.aclRedisClient.del(`${bucket}:${key}`);
-      this.logger.info(`ACL data for ${bucket}:${key} key successfully deleted from redis`);
+      this.logger?.info(`ACL data for ${bucket}:${key} key successfully deleted from redis`);
     }
     return {
       status: [{ id: key, code: 200, message: 'success' }],
       operation_status: OPERATION_STATUS_SUCCESS
     };
-  }
-
-  /**
-   *  disable access control
-   */
-  disableAC() {
-    try {
-      this.cfg.set('authorization:enabled', false);
-      updateConfig(this.cfg);
-    } catch (err: any) {
-      this.logger.error('Error caught disabling authorization:', { err });
-      this.cfg.set('authorization:enabled', this.authZCheck);
-    }
-  }
-
-  /**
-   *  enables access control
-   */
-  enableAC() {
-    try {
-      this.cfg.set('authorization:enabled', true);
-      updateConfig(this.cfg);
-    } catch (err: any) {
-      this.logger.error('Error caught enabling authorization:', { err });
-      this.cfg.set('authorization:enabled', this.authZCheck);
-    }
-  }
-
-  /**
-   *  restore AC state to previous vale either before enabling or disabling AC
-   */
-  restoreAC() {
-    try {
-      this.cfg.set('authorization:enabled', this.authZCheck);
-      updateConfig(this.cfg);
-    } catch (err: any) {
-      this.logger.error('Error caught enabling authorization:', { err });
-      this.cfg.set('authorization:enabled', this.authZCheck);
-    }
   }
 }

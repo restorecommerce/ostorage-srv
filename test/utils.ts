@@ -1,4 +1,9 @@
-export const permitCreateObjRule = {
+import {
+  Effect,
+  Rule
+} from "@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/rule";
+
+export const permitCreateObjRule: Rule = {
   id: 'permit_rule_id',
   target: {
     actions: [],
@@ -13,10 +18,10 @@ export const permitCreateObjRule = {
         value: 'urn:restorecommerce:acs:model:organization.Organization'
       }]
   },
-  effect: 'PERMIT'
+  effect: Effect.PERMIT
 };
 
-export const denyCreateObjRule = {
+export const denyCreateObjRule: Rule = {
   id: 'permit_rule_id',
   target: {
     actions: [],
@@ -31,7 +36,7 @@ export const denyCreateObjRule = {
         value: 'urn:restorecommerce:acs:model:organization.Organization'
       }]
   },
-  effect: 'DENY'
+  effect: Effect.DENY
 };
 
 export const bucketPolicySetRQ = {
@@ -51,7 +56,7 @@ export const bucketPolicySetRQ = {
             }],
             subjects: []
           }, effect: '',
-          rules: [],
+          rules: new Array<Rule>(),
           has_rules: true
         }]
     }]

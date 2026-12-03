@@ -1,13 +1,10 @@
-import { createServiceConfig } from '@restorecommerce/service-config';
-import * as _ from 'lodash-es';
+import { createServiceConfig, ServiceConfig } from '@restorecommerce/service-config';
 import { Events, registerProtoMeta, Topic } from '@restorecommerce/kafka-client';
-import { createLogger } from '@restorecommerce/logger';
+import { createLogger, Logger } from '@restorecommerce/logger';
 import * as chassis from '@restorecommerce/chassis-srv';
-import { Service } from './service.js';
 import { OStorageCommandInterface } from './commandInterface.js';
 import { createClient, RedisClientType } from 'redis';
 import { initAuthZ, ACSAuthZ, initializeCache } from '@restorecommerce/acs-client';
-import { Logger } from 'winston';
 import { createChannel, createClient as createGrpcClient } from '@restorecommerce/grpc-client';
 import { ObjectServiceDefinition, protoMetadata as ostorageMeta } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/ostorage.js';
 import { CommandInterfaceServiceDefinition, protoMetadata as commandInterfaceMeta } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/commandinterface.js';
@@ -18,27 +15,27 @@ import {
 import { ServerReflectionService } from 'nice-grpc-server-reflection';
 import { UserServiceClient, UserServiceDefinition } from '@restorecommerce/rc-grpc-clients/dist/generated-server/io/restorecommerce/user.js';
 import { BindConfig } from '@restorecommerce/chassis-srv/lib/microservice/transport/provider/grpc/index.js';
+import { ObjectService } from './service.js';
 
 // register for kafka events
 registerProtoMeta(ostorageMeta, commandInterfaceMeta, reflectionMeta);
 
-interface Topics {
-  [key: string]: Topic;
-}
-
 export class Worker {
   events: Events;
   server: any;
-  logger: Logger;
-  cfg: any;
-  topics: Topics;
+  topics: Record<string, Topic>;
   offsetStore: chassis.OffsetStore;
-  authZ: ACSAuthZ;
-  oss: Service;
-  constructor(cfg?: any) {
-    this.cfg = cfg || createServiceConfig(process.cwd());
+  oss: ObjectService;
+
+  constructor(
+    readonly cfg?: ServiceConfig,
+    readonly logger?: Logger,
+  ) {
+    this.cfg = cfg ?? createServiceConfig(
+      process.cwd()
+    );
     const loggerCfg = this.cfg.get('logger');
-    this.logger = createLogger(loggerCfg);
+    this.logger = logger ?? createLogger(loggerCfg);
     this.topics = {};
   }
 
@@ -47,7 +44,6 @@ export class Worker {
     const cfg = this.cfg;
     const logger = this.logger;
     const kafkaCfg = cfg.get('events:kafka');
-
     const server = new chassis.Server(cfg.get('server'), logger);
 
     // topics
@@ -55,18 +51,16 @@ export class Worker {
     const events: any = new Events(cfg.get('events:kafka'), logger);
     await events.start();
     this.offsetStore = new chassis.OffsetStore(events, cfg, logger);
-
-    const authZ = await initAuthZ(this.cfg) as ACSAuthZ;
-    this.authZ = authZ;
-
+    
     // init redisClient
     const redisConfig = cfg.get('redis');
     redisConfig.database = cfg.get('redis:db-indexes:db-subject');
     const redisClient: RedisClientType<any, any> = createClient(redisConfig);
     redisClient.on('error', (err) => logger.error('Redis client error in subject store', err));
     await redisClient.connect();
-
+    
     // init ACS cache
+    await initAuthZ(this.cfg) as ACSAuthZ;
     await initializeCache();
 
     // init ids-client to lookup token in case subject does not contain id
@@ -86,7 +80,7 @@ export class Worker {
       await cis.command(msg, context);
     };
 
-    const topicTypes = _.keys(kafkaCfg.topics);
+    const topicTypes = Object.keys(kafkaCfg.topics);
     for (const topicType of topicTypes) {
       const topicName = kafkaCfg.topics[topicType].topic;
       this.topics[topicType] = await events.topic(topicName);
@@ -105,8 +99,13 @@ export class Worker {
     const aclRedisClient: RedisClientType<any, any> = createClient(redisConfig);
     aclRedisClient.on('error', (err) => logger.error('Redis client error in ACL store', err));
     await aclRedisClient.connect();
-    const oss = new Service(cfg, logger, this.topics, this.authZ, idsService,
-      aclRedisClient);
+    const oss = new ObjectService(
+      cfg,
+      logger,
+      this.topics,
+      idsService,
+      aclRedisClient
+    );
     this.oss = oss;
 
     // list of service names

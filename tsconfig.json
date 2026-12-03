@@ -1,14 +1,12 @@
 {
   "extends": "./node_modules/@restorecommerce/dev/tsconfig.json",
-  "compilerOptions": {
-    "rootDir": "./"
-  },
   "include": [
     "./src/**/*.ts"
   ],
   "exclude": [
     "node_modules",
-    "lib",
+    "dist",
+    "test",
     "doc"
   ]
 }
