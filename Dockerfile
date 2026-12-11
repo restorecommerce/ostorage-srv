@@ -26,7 +26,4 @@ COPY --chown=node:node --from=build $APP_HOME/dist $APP_HOME/dist
 
 EXPOSE 50051
 
-USER root
-USER node
-
-CMD [ "node", "./lib/start.cjs" ]
+CMD [ "node", "./dist/start.cjs" ]
